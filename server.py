@@ -25,6 +25,16 @@ load_dotenv(BASE_DIR / ".env")
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# OpenRouter fallback provider (OpenAI-compatible API)
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+OPENROUTER_VISION_MODEL = os.getenv(
+    "OPENROUTER_VISION_MODEL",
+    OPENROUTER_MODEL
+)
+OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "")
+OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Galaxy Nova AI")
 DATABASE_FILE = BASE_DIR / "training_data.json"
 MAX_RETRIES_PER_KEY = 2
 REQUEST_TIMEOUT = 90
@@ -53,6 +63,20 @@ if not API_KEYS:
 
 logger.info("Galaxy Nova AI starting")
 logger.info("Groq API keys loaded: %s", len(API_KEYS))
+
+# Load up to 20 OpenRouter keys. These are used only if Groq is unavailable.
+OPENROUTER_API_KEYS = []
+for number in range(1, 21):
+    key = os.getenv(f"OPENROUTER_API_KEY_{number}")
+    if key and key.strip():
+        OPENROUTER_API_KEYS.append(key.strip())
+
+if not OPENROUTER_API_KEYS:
+    key = os.getenv("OPENROUTER_API_KEY")
+    if key and key.strip():
+        OPENROUTER_API_KEYS.append(key.strip())
+
+logger.info("OpenRouter fallback keys loaded: %s", len(OPENROUTER_API_KEYS))
 logger.info("Text model: %s | Vision model: %s", MODEL, VISION_MODEL)
 
 # ==================================================
@@ -316,7 +340,8 @@ def extract_pdf_text(pdf: PDFInput):
 # ==================================================
 async def ask_groq(messages, image_data_uri=None):
     if not API_KEYS:
-        return "No Groq API keys configured. Add GROQ_API_KEY_1 to your environment variables."
+        logger.warning("No Groq keys configured; trying OpenRouter fallback")
+        return await ask_openrouter(messages, image_data_uri)
 
     model = VISION_MODEL if image_data_uri else MODEL
     outgoing = [dict(item) for item in messages]
@@ -392,19 +417,119 @@ async def ask_groq(messages, image_data_uri=None):
             logger.info("Moving to next Groq API key")
 
     logger.error("All Groq keys failed: %s", errors)
+    logger.warning("Groq failed; trying OpenRouter fallback")
+    return await ask_openrouter(messages, image_data_uri)
+
+
+# ==================================================
+# 9B. OPENROUTER FALLBACK API WITH KEY ROTATION
+# ==================================================
+async def ask_openrouter(messages, image_data_uri=None):
+    if not OPENROUTER_API_KEYS:
+        return (
+            "Groq and OpenRouter are unavailable. Configure GROQ_API_KEY_1 "
+            "or OPENROUTER_API_KEY_1 in your server environment."
+        )
+
+    model = OPENROUTER_VISION_MODEL if image_data_uri else OPENROUTER_MODEL
+    outgoing = [dict(item) for item in messages]
+
+    if image_data_uri:
+        for item in reversed(outgoing):
+            if item["role"] == "user":
+                item["content"] = [
+                    {"type": "text", "text": item["content"]},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}}
+                ]
+                break
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing,
+        "temperature": 0.7,
+        "max_tokens": 4096,
+        "stream": False
+    }
+
+    errors = []
+    retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        for index, api_key in enumerate(OPENROUTER_API_KEYS, start=1):
+            for attempt in range(MAX_RETRIES_PER_KEY):
+                try:
+                    logger.info(
+                        "Trying OpenRouter key %s, attempt %s, model %s",
+                        index, attempt + 1, model
+                    )
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                        "X-Title": OPENROUTER_APP_NAME
+                    }
+                    if OPENROUTER_SITE_URL:
+                        headers["HTTP-Referer"] = OPENROUTER_SITE_URL
+
+                    response = await client.post(
+                        OPENROUTER_URL,
+                        headers=headers,
+                        json=payload
+                    )
+
+                    if response.status_code == 200:
+                        data = response.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            reply = choices[0].get("message", {}).get("content", "")
+                            if isinstance(reply, str) and reply.strip():
+                                logger.info("OpenRouter succeeded using key %s", index)
+                                return reply.strip()
+                        errors.append(f"OpenRouter key {index}: Empty response")
+                        break
+
+                    status = response.status_code
+                    errors.append(
+                        f"OpenRouter key {index}: HTTP {status}: {response.text[:500]}"
+                    )
+                    logger.warning("OpenRouter key %s returned HTTP %s", index, status)
+                    if status not in retryable_statuses:
+                        break
+
+                    retry_after = response.headers.get("retry-after")
+                    try:
+                        delay = (
+                            min(max(float(retry_after), 1), 30)
+                            if retry_after else 2 ** (attempt + 1)
+                        )
+                    except ValueError:
+                        delay = 2 ** (attempt + 1)
+
+                except httpx.TimeoutException:
+                    errors.append(f"OpenRouter key {index}: Request timed out")
+                    delay = 2 ** (attempt + 1)
+                except httpx.TransportError:
+                    errors.append(f"OpenRouter key {index}: Network error")
+                    delay = 2 ** (attempt + 1)
+                except Exception as error:
+                    logger.exception("Unexpected OpenRouter error")
+                    errors.append(f"OpenRouter key {index}: {str(error)}")
+                    break
+
+                if attempt < MAX_RETRIES_PER_KEY - 1:
+                    await asyncio.sleep(delay + random.uniform(0, 1))
+
+    logger.error("All OpenRouter keys failed: %s", errors)
     if any("401" in error for error in errors):
-        return "A Groq API key was rejected. Check your API keys."
+        return "An OpenRouter API key was rejected. Check your OpenRouter API keys."
+    if any("402" in error for error in errors):
+        return "OpenRouter credits or account balance may be insufficient."
     if any("403" in error for error in errors):
-        return "Groq denied access. Check project permissions and model access."
+        return "OpenRouter denied access. Check model access and account permissions."
     if any("404" in error for error in errors):
-        return f"Groq model '{model}' was not found or is unavailable. Check your environment variables."
+        return f"OpenRouter model '{model}' was not found or is unavailable. Check your .env setting."
     if any("429" in error for error in errors):
-        return "Groq rate limit or usage quota reached. Please try again later."
-    if any(any(str(code) in error for code in (500, 502, 503, 504)) for error in errors):
-        return "Groq is temporarily experiencing a service problem. Please try again shortly."
-    if any("timed out" in error.lower() for error in errors):
-        return "Groq requests timed out. Please try again shortly."
-    return "Groq AI is temporarily unavailable. Check your API keys and Render logs."
+        return "OpenRouter rate limit or usage quota reached. Please try again later."
+    return "OpenRouter AI is temporarily unavailable. Check your API keys and server logs."
 
 # ==================================================
 # 10. MAIN CHAT ENDPOINT
@@ -473,10 +598,13 @@ async def health():
     return {
         "status": "online",
         "app": "Galaxy Nova AI",
-        "provider": "Groq",
+        "provider": "Groq with OpenRouter fallback",
         "model": MODEL,
         "vision_model": VISION_MODEL,
         "api_keys_loaded": len(API_KEYS),
+        "openrouter_model": OPENROUTER_MODEL,
+        "openrouter_vision_model": OPENROUTER_VISION_MODEL,
+        "openrouter_api_keys_loaded": len(OPENROUTER_API_KEYS),
         "database_entries": len(DATABASE),
         "image_upload_enabled": True,
         "pdf_upload_enabled": True,
